@@ -14,6 +14,7 @@
 #   [3] KV block-pool negative-count clamp -> stops the mid-run engine crash
 #   [4] vLLM PR #51705 (pinned)            -> Kimi-K3 DSpark DCP correctness
 #   [5] ROCm DCP FULL-cudagraph gate       -> keep the requested FULL graphs
+#   [6] AITER fp8 Gluon verify overlay      -> make fp8 DCP verify capturable
 #
 # Env:
 #   SKIP_KIMI_PATCHES=1   skip everything
@@ -248,7 +249,7 @@ EOF
 # Vendor a production-only rebase of the current PR head onto ac7509 instead.
 # It is generated from the PR's production commits plus all review fixes, while
 # deliberately excluding later experimental fp8-Gluon/query-replication work.
-PR51705_SHA="3878c9da4903628d7284ac6e9ee6bb39229d728e93bdff24a779c56f9ddaee1d"
+PR51705_SHA="75c7d122145708e60f40121dd0e56a254b39012ed49470af0391dd0a6549f20d"
 patch_pr51705() {
     local label="pr51705"
     local root; root=$($PY -c 'import vllm,os;print(os.path.dirname(os.path.dirname(vllm.__file__)))' 2>/dev/null)
@@ -337,6 +338,40 @@ print("[dcp-full-cudagraph] patched", p)
 EOF
 }
 
+# -----------------------------------------------------------------------------
+# [6] AITER: fp8 batched Gluon MLA needed by DCP multi-token verify
+# -----------------------------------------------------------------------------
+# The image's AITER wrapper limits bh16bn128 to batch_size=1 and cannot return
+# the per-row LSE needed by DCP. This reviewed overlay is the exact kernel used
+# by the validated fp8 DCP run; pin it independently from the vLLM patch.
+AITER_GLUON_SHA="dcc51338a9e679fdd0364a7b0054c2b38377888846a9552840f5f20e4810954e"
+patch_aiter_gluon_fp8_dcp() {
+    local label="aiter-gluon-fp8-dcp"
+    local target; target=$(_modfile aiter.ops.triton.gluon.mla_gluon)
+    local source="$(dirname "$0")/mla_gluon_fp8_dcp.py"
+    if [ -z "$target" ] || [ ! -f "$target" ]; then
+        echo "[$label] target not found." >&2
+        return 1
+    fi
+    if [ ! -f "$source" ]; then
+        echo "[$label] vendored overlay not found: $source" >&2
+        return 1
+    fi
+    local got; got=$(sha256sum "$source" | cut -d" " -f1)
+    if [ "$got" != "$AITER_GLUON_SHA" ]; then
+        echo "[$label] sha256 mismatch; refusing overlay." >&2
+        return 1
+    fi
+    if [ "$(sha256sum "$target" | cut -d" " -f1)" = "$AITER_GLUON_SHA" ]; then
+        echo "[$label] already patched."
+        return 0
+    fi
+    cp -n "$target" "$target.orig" 2>/dev/null || true
+    cp "$source" "$target"
+    $PY -m py_compile "$target"
+    echo "[$label] patched $target"
+}
+
 # Per-patch switches, so a single patch can be isolated without disabling the
 # others. Note patch [1] is load-bearing: without it ROCM_AITER_FA prefill dies
 # at warmup with the fmha_fwd_bf16_opus TypeError, so skipping it does not give
@@ -362,4 +397,5 @@ else
 fi
 patch_pr51705
 patch_dcp_full_cudagraph
+patch_aiter_gluon_fp8_dcp
 echo "[kimi-patches] done."
