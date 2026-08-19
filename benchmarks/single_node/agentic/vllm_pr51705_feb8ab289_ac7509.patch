@@ -897,6 +897,23 @@ index ccbdf7289..6e5609eb5 100644
 +            # wrong heads.
 +            lse = AiterMLAHelper.get_mla_unpadded_lse(self._decode_num_heads, lse)
 +        return output, lse
+diff --git a/vllm/v1/attention/backends/mla/triton_mla.py b/vllm/v1/attention/backends/mla/triton_mla.py
+index e55076700..6389e8fc3 100644
+--- a/vllm/v1/attention/backends/mla/triton_mla.py
++++ b/vllm/v1/attention/backends/mla/triton_mla.py
+@@ -63,7 +63,11 @@ class TritonMLAMetadataBuilder(MLACommonMetadataBuilder[MLACommonMetadata]):
+         # the decode path; raise its reorder threshold to the spec block length
+         # so full-cudagraph capture admits it. Causal usage stays single-token.
+         if getattr(self, "non_causal_multi_token_decode", False):
+-            self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
++            self._init_reorder_batch_threshold(
++                1,
++                supports_spec_as_decode=True,
++                dcp_world_size=self.dcp_world_size,
++            )
+         self._reserve_attn_logits_workspace()
+ 
+     def update_draft_decode_metadata(self, _metadata: MLACommonMetadata) -> None:
 diff --git a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
 index f5cd79b28..48710f948 100644
 --- a/vllm/v1/core/kv_cache_coordinator.py

@@ -97,7 +97,9 @@ bash "$(dirname "$0")/apply_k3_container_patches.sh" || true
 # that crash is gated on VLLM_ROCM_USE_AITER alone (AiterFlashAttnPrefillBackend
 # .is_available() consults only rocm_aiter_ops.is_enabled()), so disabling the
 # others just loses the MoE kernels while keeping the failure.
-export VLLM_ROCM_AITER_MLA_ASM_PADDING=asm
+# DCP verify needs Gluon's global causal window and per-row LSE. Decode still
+# uses the fp8 ASM kernel; this mode only permits the multi-token Gluon route.
+export VLLM_ROCM_AITER_MLA_ASM_PADDING=gluon
 export VLLM_ROCM_USE_AITER=1
 export SAFETENSORS_FAST_GPU=1
 export VLLM_ROCM_USE_AITER_MOE_SITUV2_A8W4=1

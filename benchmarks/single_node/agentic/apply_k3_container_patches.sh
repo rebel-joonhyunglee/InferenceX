@@ -247,9 +247,9 @@ EOF
 # The raw GitHub PR diff no longer applies to the older #2602 image: test files
 # are absent from the runtime image and four production hunks have drifted.
 # Vendor a production-only rebase of the current PR head onto ac7509 instead.
-# It is generated from the PR's production commits plus all review fixes, while
-# deliberately excluding later experimental fp8-Gluon/query-replication work.
-PR51705_SHA="75c7d122145708e60f40121dd0e56a254b39012ed49470af0391dd0a6549f20d"
+# It is generated from the PR's production commits plus the fp8-Gluon and
+# replicated-draft fixes required by this DCP/DSpark configuration.
+PR51705_SHA="34295e89523abe166f078738569fd66d3900979a929d1ca18f243facb96cbe48"
 patch_pr51705() {
     local label="pr51705"
     local root; root=$($PY -c 'import vllm,os;print(os.path.dirname(os.path.dirname(vllm.__file__)))' 2>/dev/null)
