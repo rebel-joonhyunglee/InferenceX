@@ -39,7 +39,7 @@ set -x
 #   KV_CACHE_DTYPE           fp8    (default for every arm; =auto for a bf16 A/B)
 #   KV_BLOCK_SIZE            unset  (unset -> vLLM sizes the page; 128 under fp8)
 #   MAX_MODEL_LEN            1M     
-#   SPEC_DECODE              true   (this is the _mtp DSpark recipe; =false for a no-spec A/B)
+#   SPEC_DECODING            mtp    (set to none for the no-DSpark arm)
 #   SPEC_NUM_TOKENS          2      (DSpark draft length; validated by the _mtp config)
 
 source "$(dirname "$0")/../../benchmark_lib.sh"
@@ -174,7 +174,9 @@ fi
 SPEC_NUM_TOKENS="${SPEC_NUM_TOKENS:-2}"
 SYNTHETIC_ACCEPT_LEN=2.51
 
-if [ "${EVAL_ONLY:-false}" = "true" ]; then
+if [ "${SPEC_DECODING:-mtp}" = "none" ]; then
+    SPEC_ARGS=()
+elif [ "${EVAL_ONLY:-false}" = "true" ]; then
     SPEC_ARGS=(
         --speculative-config
         "{\"model\":\"Inferact/Kimi-K3-DSpark\",\"num_speculative_tokens\":$SPEC_NUM_TOKENS,\"method\":\"dspark\",\"attention_backend\":\"TRITON_MLA\",\"kv_cache_dtype\":\"auto\",\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\": \"block\"}"
@@ -235,6 +237,19 @@ if [ -n "$MLA_PREFILL_BACKEND" ]; then
     )
 fi
 
+# ---- Decode context parallelism ---------------------------------------------
+# This branch is a DCP-only experiment: TP8 x DCP8, direct A2A reduction, and
+# token-granular KV interleave. Reject an accidentally generated non-DCP row.
+if [ "${DCP_SIZE:-1}" -ne 8 ]; then
+    echo "Error: this recipe requires DCP_SIZE=8, got ${DCP_SIZE:-unset}." >&2
+    exit 1
+fi
+DCP_ARGS=(
+    --decode-context-parallel-size "$DCP_SIZE"
+    --dcp-comm-backend a2a
+    --cp-kv-cache-interleave-size 1
+)
+
 # ---- HIP graph ------------------------------------------------------------
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-$(( CONC * 2 ))}"
 MAX_CUDAGRAPH_CAPTURE_SIZE="${MAX_CUDAGRAPH_CAPTURE_SIZE:-$(( MAX_NUM_SEQS * 3 ))}"
@@ -260,6 +275,7 @@ VLLM_CMD=(
     --gpu-memory-utilization "$GPU_MEM_UTIL"
     --language-model-only
     --max-num-seqs "$MAX_NUM_SEQS"
+    "${DCP_ARGS[@]}"
     --enable-auto-tool-choice
     --tool-call-parser kimi_k3
     --reasoning-parser kimi_k3

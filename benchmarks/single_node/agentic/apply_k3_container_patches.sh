@@ -12,6 +12,8 @@
 #   [1] aiter pybind11 internals mismatch  -> unblocks ROCM_AITER_FA prefill
 #   [2] TritonMLA cudagraph support        -> FULL cudagraphs for DSpark (5.52x TPOT)
 #   [3] KV block-pool negative-count clamp -> stops the mid-run engine crash
+#   [4] vLLM PR #51705 (pinned)            -> Kimi-K3 DSpark DCP correctness
+#   [5] ROCm DCP FULL-cudagraph gate       -> keep the requested FULL graphs
 #
 # Env:
 #   SKIP_KIMI_PATCHES=1   skip everything
@@ -238,6 +240,103 @@ print("[kv-blockpool] patched", p)
 EOF
 }
 
+# -----------------------------------------------------------------------------
+# [4] vLLM PR #51705 -- Kimi-K3 DSpark DCP support
+# -----------------------------------------------------------------------------
+# The raw GitHub PR diff no longer applies to the older #2602 image: test files
+# are absent from the runtime image and four production hunks have drifted.
+# Vendor a production-only rebase of the current PR head onto ac7509 instead.
+# It is generated from the PR's production commits plus all review fixes, while
+# deliberately excluding later experimental fp8-Gluon/query-replication work.
+PR51705_SHA="3878c9da4903628d7284ac6e9ee6bb39229d728e93bdff24a779c56f9ddaee1d"
+patch_pr51705() {
+    local label="pr51705"
+    local root; root=$($PY -c 'import vllm,os;print(os.path.dirname(os.path.dirname(vllm.__file__)))' 2>/dev/null)
+    if [ -z "$root" ] || [ ! -d "$root/vllm" ]; then
+        echo "[$label] vllm root not found." >&2
+        return 1
+    fi
+    if grep -q "dcp_local_verify_row_lens" \
+        "$root/vllm/v1/attention/backends/mla/rocm_aiter_mla.py" 2>/dev/null; then
+        echo "[$label] already patched."
+        return 0
+    fi
+
+    local diff_file
+    diff_file="$(dirname "$0")/vllm_pr51705_feb8ab289_ac7509.patch"
+    if [ ! -f "$diff_file" ]; then
+        echo "[$label] vendored production patch not found: $diff_file" >&2
+        return 1
+    fi
+    local got; got=$(sha256sum "$diff_file" | cut -d" " -f1)
+    if [ "$got" != "$PR51705_SHA" ]; then
+        echo "[$label] sha256 mismatch; refusing an unreviewed PR revision." >&2
+        echo "[$label] expected $PR51705_SHA" >&2
+        echo "[$label] got      $got" >&2
+        return 1
+    fi
+    if ! patch -p1 -d "$root" --dry-run --forward < "$diff_file"; then
+        echo "[$label] dry-run failed; refusing a partial patch." >&2
+        return 1
+    fi
+    if ! patch -p1 -d "$root" --forward --backup \
+        --suffix=.pr51705.orig < "$diff_file"; then
+        echo "[$label] apply failed after a clean dry-run." >&2
+        return 1
+    fi
+    grep -q "dcp_local_verify_row_lens" \
+        "$root/vllm/v1/attention/backends/mla/rocm_aiter_mla.py"
+    echo "[$label] applied PR #51705 head feb8ab289 (sha ${PR51705_SHA:0:16})."
+}
+
+# -----------------------------------------------------------------------------
+# [5] vLLM: keep FULL cudagraphs when DCP is enabled on ROCm
+# -----------------------------------------------------------------------------
+# ROCm currently overrides FULL_AND_PIECEWISE to PIECEWISE whenever DCP > 1.
+# This benchmark explicitly evaluates the experimental FULL path, so remove only
+# that DCP downgrade. The existing PCP downgrade remains unchanged.
+patch_dcp_full_cudagraph() {
+    local label="dcp-full-cudagraph"
+    local target; target=$(_modfile vllm.platforms.rocm)
+    if [ -z "$target" ] || [ ! -f "$target" ]; then
+        echo "[$label] target not found." >&2
+        return 1
+    fi
+    if grep -q "KIMI-PATCH-DCP-FULL-CUDAGRAPH" "$target"; then
+        echo "[$label] already patched."
+        return 0
+    fi
+    cp -n "$target" "$target.orig" 2>/dev/null || true
+    $PY - "$target" <<'EOF'
+import io
+import sys
+
+p = sys.argv[1]
+src = io.open(p, encoding="utf-8").read()
+old = """            # decode context parallel does not support full cudagraphs
+            if parallel_config.decode_context_parallel_size > 1:
+                logger.warning_once(
+                    "Decode context parallel (DCP) is enabled, which is "
+                    "incompatible with full CUDA graphs. "
+                    "Overriding cudagraph_mode to PIECEWISE."
+                )
+                compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE"""
+new = """            # KIMI-PATCH-DCP-FULL-CUDAGRAPH: this benchmark explicitly
+            # evaluates DCP with full cudagraphs on ROCm.
+            if parallel_config.decode_context_parallel_size > 1:
+                logger.warning_once(
+                    "DCP is enabled: keeping experimental full CUDA graphs."
+                )"""
+if src.count(old) != 1:
+    sys.stderr.write(
+        "[dcp-full-cudagraph] anchor missing or not unique; aborting.\\n"
+    )
+    sys.exit(1)
+io.open(p, "w", encoding="utf-8").write(src.replace(old, new))
+print("[dcp-full-cudagraph] patched", p)
+EOF
+}
+
 # Per-patch switches, so a single patch can be isolated without disabling the
 # others. Note patch [1] is load-bearing: without it ROCM_AITER_FA prefill dies
 # at warmup with the fmha_fwd_bf16_opus TypeError, so skipping it does not give
@@ -261,4 +360,6 @@ if [ "${SKIP_PATCH_BLOCKPOOL:-0}" = "1" ]; then
 else
     patch_kv_blockpool || true
 fi
+patch_pr51705
+patch_dcp_full_cudagraph
 echo "[kimi-patches] done."
